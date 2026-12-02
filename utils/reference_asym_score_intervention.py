@@ -890,8 +890,13 @@ class ReferenceAsymmetryController:
 
 def _patched_llama_attention_forward(
     controller: ReferenceAsymmetryController,
+    *,
+    allow_cache: bool = False,
+    observe_probabilities=None,
+    transform_probabilities=None,
+    observe_head_output=None,
 ):
-    """Return Transformers 4.42.3 eager forward plus one tail-score edit."""
+    """Return Transformers 4.42.3 eager forward with optional attention callbacks."""
 
     def forward(
         self,
@@ -904,11 +909,11 @@ def _patched_llama_attention_forward(
         cache_position: Optional[torch.LongTensor] = None,
         **kwargs,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
-        if use_cache:
+        if use_cache and not allow_cache:
             raise UnsupportedAttentionCacheError(
                 "reference score intervention requires use_cache=False"
             )
-        if past_key_value is not None:
+        if past_key_value is not None and not allow_cache:
             raise UnsupportedAttentionCacheError(
                 "reference score intervention does not support past_key_value"
             )
@@ -967,6 +972,11 @@ def _patched_llama_attention_forward(
             cos,
             sin,
         )
+        if past_key_value is not None:
+            key_states, value_states = past_key_value.update(
+                key_states, value_states, self.layer_idx,
+                {"sin": sin, "cos": cos, "cache_position": cache_position},
+            )
         key_states = modeling_llama.repeat_kv(
             key_states,
             self.num_key_value_groups,
@@ -984,6 +994,7 @@ def _patched_llama_attention_forward(
         # pre-mask/pre-softmax, are interpolated toward the original reference.
         attn_weights = controller.apply(self.layer_idx, attn_weights)
 
+        causal_mask = None
         if attention_mask is not None:
             causal_mask = attention_mask[:, :, :, : key_states.shape[-2]]
             attn_weights = attn_weights + causal_mask
@@ -992,12 +1003,18 @@ def _patched_llama_attention_forward(
             dim=-1,
             dtype=torch.float32,
         ).to(query_states.dtype)
+        if observe_probabilities is not None:
+            observe_probabilities(attn_weights, causal_mask)
+        if transform_probabilities is not None:
+            attn_weights = transform_probabilities(attn_weights)
         attn_weights = nn.functional.dropout(
             attn_weights,
             p=self.attention_dropout,
             training=self.training,
         )
         attn_output = torch.matmul(attn_weights, value_states)
+        if observe_head_output is not None:
+            observe_head_output(attn_output)
 
         if attn_output.size() != (
             bsz,
