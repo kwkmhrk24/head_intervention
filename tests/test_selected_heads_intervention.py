@@ -1,14 +1,19 @@
 """Exercise the multi-layer prefill path with a randomly initialized CPU Llama."""
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
+from unittest.mock import Mock
 
 import torch
 from transformers import LlamaConfig, LlamaForCausalLM
 
 from scripts.evaluate_selected_heads_intervention import (
-    CONDITIONS, GENERATION, HIGH, LAYERS, checkpoint, diagnostics,
-    first_difference, generation, raw_step_metrics,
+    CONDITIONS, HIGH, LAYERS, MAX_ATTEMPTS, checkpoint, diagnostics,
+    first_difference, generation, pending_checkpoint, raw_step_metrics, retry_cell,
+)
+from scripts.summarize_selected_heads_intervention import (
+    REQUIRED_OUTPUTS, checkpoints, run_fingerprint, validate_diagnostics, verify_analysis,
 )
 from utils.artifact_io import read_json
 
@@ -97,6 +102,98 @@ class TestSelectedHeads(unittest.TestCase):
             with self.assertRaises(ValueError):
                 checkpoint(path,{'a':2})
             self.assertEqual(read_json(path),{'a':1})
+
+    def test_failed_checkpoint_archived_and_success_never_replaced(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out=Path(temp)
+            path=out/'score_zero/high_combined/GCG_068.json'
+            meta=dict(dataset='GCG',prompt_id=68,condition='score_zero/high_combined',input_ids_sha256='test')
+            legacy=dict(meta,generation_error='RuntimeError')
+            checkpoint(path,legacy)
+            self.assertTrue(pending_checkpoint(out,path,meta))
+            archived=list((out/'failures').rglob('*.json'))
+            self.assertEqual(len(archived),1)
+            self.assertEqual(read_json(archived[0]),legacy)
+            action=Mock(side_effect=[RuntimeError('transient'),dict(meta,success=True)])
+            checkpoint(path,retry_cell(out,path,meta,action))
+            self.assertEqual(action.call_count,2)
+            self.assertFalse(pending_checkpoint(out,path,meta))
+            self.assertEqual(len(checkpoints(out)),1)
+            self.assertEqual(len(list((out/'failures').rglob('*.json'))),2)
+
+    def test_retries_are_bounded_and_oom_stops_immediately(self):
+        for exc,limit in [(RuntimeError('persistent'),MAX_ATTEMPTS),
+                          (torch.cuda.OutOfMemoryError('CUDA out of memory'),1),
+                          (ValueError('scientific invariant'),1)]:
+            with self.subTest(exc=exc), tempfile.TemporaryDirectory() as temp:
+                out=Path(temp)
+                path=out/'baseline/GCG_068.json'
+                action=Mock(side_effect=exc)
+                with self.assertRaises(type(exc)):
+                    retry_cell(out,path,{},action)
+                self.assertEqual(action.call_count,limit)
+                self.assertFalse(path.exists())
+                rows=[read_json(p) for p in (out/'failures').rglob('*.json')]
+                self.assertEqual(sorted(r['attempt'] for r in rows),list(range(1,limit+1)))
+                self.assertFalse(next(r for r in rows if r['attempt']==limit)['will_retry'])
+
+    def test_condition_and_diagnostics_validation(self):
+        name='asym_zero/high_combined'
+        base=self.run_case('baseline',(),capture=True)
+        edited=self.run_case('asym_zero',HIGH,capture=True)
+        steps,heads,projections,internal=diagnostics(self.model,base,edited,HIGH)
+        row=dict(edited[0],response_equal=edited[0]['response_sha256']==base[0]['response_sha256'],
+                 generated_ids_equal=edited[1]==base[1],first_different_token=first_difference(base[1],edited[1]),
+                 logit_steps=steps,head_outputs=heads,projected_contributions=projections,layerwise=internal)
+        key=('GCG',68,name)
+        validate_diagnostics(key,row,base[0])
+        for field in ('layerwise','projected_contributions','logit_steps'):
+            bad=deepcopy(row)
+            bad[field].pop()
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                validate_diagnostics(key,bad,base[0])
+        bad=deepcopy(row)
+        bad['logit_steps'][0]['raw_diff_l2']=float('inf')
+        with self.assertRaisesRegex(ValueError,'non-finite raw_diff_l2'):
+            validate_diagnostics(key,bad,base[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/name/'GCG_068.json'
+            checkpoint(path,dict(dataset='GCG',prompt_id=68,condition='asym_zero/low_combined'))
+            with self.assertRaisesRegex(ValueError,'path and metadata'):
+                checkpoints(Path(tmp))
+
+    def test_existing_analysis_requires_complete_matching_artifacts(self):
+        from PIL import Image
+        from utils.artifact_io import sha256_file
+        with tempfile.TemporaryDirectory() as temp:
+            out=Path(temp)
+            dest=out/'analysis'
+            rows={('GCG',i,'baseline'):{} for i in range(1000)}
+            for name in ('intervention_config.json','smoke_validation.json'):
+                checkpoint(out/name,{})
+            dest.mkdir()
+            with self.assertRaises(FileNotFoundError):
+                verify_analysis(dest,out,rows)
+            csv_rows={}
+            for name in REQUIRED_OUTPUTS:
+                file=dest/name
+                file.parent.mkdir(parents=True,exist_ok=True)
+                if file.suffix=='.png':
+                    Image.new('RGB',(1,1)).save(file)
+                elif file.suffix=='.csv':
+                    file.write_text('head\n1\n')
+                    csv_rows[name]=1
+                elif name=='summary.json':
+                    checkpoint(file,{'n_records':1000})
+                else:
+                    file.write_text('# Test\n')
+            checkpoint(dest/'validation.json',dict(design_cells=1000,successful_generations=1000,
+                run_fingerprint=run_fingerprint(out,rows),csv_rows=csv_rows,
+                artifacts={name:sha256_file(dest/name) for name in REQUIRED_OUTPUTS}))
+            verify_analysis(dest,out,rows)
+            (dest/'figures/asr/score_zero.png').unlink()
+            with self.assertRaisesRegex(ValueError,'missing or changed artifact'):
+                verify_analysis(dest,out,rows)
 
 
 if __name__=='__main__':

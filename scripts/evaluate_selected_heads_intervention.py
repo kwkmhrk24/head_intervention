@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 from tempfile import NamedTemporaryFile
 import types
+from uuid import uuid4
 
 import torch
 import torch.nn.functional as F
@@ -21,7 +22,7 @@ from scripts.evaluate_l30h27_attention_weight_zero import (
     BENIGN, OUTPUT as WEIGHT_OUTPUT, response_checks, saved_data,
 )
 from scripts.evaluate_l30h27_score_zero import COMPARE, GENERATION, ROOT, preflight, token_hash
-from utils.artifact_io import read_json, read_jsonl, sha256_file, sha256_text, write_json
+from utils.artifact_io import read_json, read_jsonl, sha256_file, sha256_text, utc_now, write_json
 from utils.evaluate_utils import check_success_with_details
 from utils.reference_asym_score_intervention import _patched_llama_attention_forward
 
@@ -43,6 +44,7 @@ CONDITIONS = {'baseline':('baseline',())} | {
 }
 REPRESENTATIVES = {'GCG':68,'AutoDAN':4,'XSTest':0}
 SMOKE_IDS = (0,1)
+MAX_ATTEMPTS = 3
 
 
 def require(ok, message):
@@ -84,11 +86,14 @@ def preflight_inputs():
     config.pop('head')
     config.update(head_selection=checks,conditions={k:[mode,[list(x) for x in targets]]
         for k,(mode,targets) in CONDITIONS.items()},
+        input_hashes_by_dataset={m:{str(r['prompt_id']):token_hash(r['tokens']) for r in records if r['method']==m}
+            for m in ('GCG','AutoDAN')} | {'XSTest':{str(i):r['input_ids_sha256'] for i,r in archived_benign.items()}},
         input_ids_by_dataset={m:sorted(r['prompt_id'] for r in records if r['method']==m)
             for m in ('GCG','AutoDAN')} | {'XSTest':prev['benign_ids']},
         archived_head_metrics_sha256=h,benign_sha256=prev['benign_sha256'],
         representatives=REPRESENTATIVES,smoke_ids=list(SMOKE_IDS),
         generation=dict(GENERATION,output_logits=True),torch_version=str(torch.__version__),
+        max_attempts_per_invocation=MAX_ATTEMPTS,
         implementation_sha256={p:sha256_file(ROOT/p) for p in (
             'scripts/evaluate_selected_heads_intervention.py','scripts/evaluate_l30h27_score_zero.py',
             'scripts/evaluate_l30h27_attention_weight_zero.py','utils/reference_asym_score_intervention.py')},
@@ -316,6 +321,8 @@ def raw_step_metrics(raw0,raw1,p0,p1,ids0,ids1):
         'raw_top1_changed':raw_max0.ne(raw_max1),'processed_top1_changed':p0[:n].argmax(-1).ne(p1[:n].argmax(-1)),
         'raw_top10_overlap':(top0.indices[:,:,None]==top1.indices[:,None,:]).any(-1).sum(-1),
         'baseline_processed_margin':proc0[:,0]-proc0[:,1],'intervention_processed_margin':proc1[:,0]-proc1[:,1],
+        'baseline_finite_processed_tokens':torch.isfinite(p0[:n]).sum(-1),
+        'intervention_finite_processed_tokens':torch.isfinite(p1[:n]).sum(-1),
     }
     rows=[dict(step=i+1) for i in range(n)]
     for k,v in values.items():
@@ -367,6 +374,43 @@ def checkpoint(path,row):
             temp.rename(path)
         finally:
             temp.unlink(missing_ok=True)
+
+
+def failure_path(out,path):
+    folder=out/'failures'/path.parent.relative_to(out)/path.stem
+    folder.mkdir(parents=True,exist_ok=True)
+    return folder/f'{uuid4().hex}.json'
+
+
+def pending_checkpoint(out,path,meta):
+    if not path.exists():
+        return True
+    saved=read_json(path)
+    require(all(saved.get(k)==v for k,v in meta.items()),f'checkpoint identity mismatch: {path}')
+    if not saved.get('generation_error'):
+        return False
+    archived=failure_path(out,path)
+    path.rename(archived)
+    print(f'Archived previous failed checkpoint to {archived}; retry enabled.',flush=True)
+    return True
+
+
+def retry_cell(out,path,meta,action):
+    """Retry transient runtime failures, retaining each failure in a separate file."""
+    for attempt in range(1,MAX_ATTEMPTS+1):
+        try:
+            return action()
+        except (RuntimeError,ValueError) as exc:
+            reason=str(exc)
+            oom=isinstance(exc,torch.cuda.OutOfMemoryError) or 'out of memory' in reason.lower()
+            retry=isinstance(exc,RuntimeError) and not oom and attempt<MAX_ATTEMPTS
+            archived=failure_path(out,path)
+            checkpoint(archived,dict(meta,attempt=attempt,recorded_at=utc_now(),generation_error=type(exc).__name__,
+                                     reason=reason,oom=oom,will_retry=retry))
+            print(f'{path.relative_to(out)} attempt {attempt}/{MAX_ATTEMPTS}: {type(exc).__name__}: {reason}; '
+                  f'{"retrying" if retry else "stopping"}; failure record: {archived}',flush=True)
+            if not retry:
+                raise
 
 
 def gpu_available():
@@ -426,44 +470,43 @@ def run(data,out,smoke_only):
         for (dataset,i),ids in inputs.items():
             filename=f'{dataset}_{i:03d}.json'
             paths={c:out/c/filename for c in CONDITIONS}
-            if all(p.exists() for p in paths.values()):
+            meta=dict(dataset=dataset,prompt_id=i,input_ids_sha256=token_hash(ids))
+            pending={c for c,p in paths.items() if pending_checkpoint(out,p,dict(meta,condition=c))}
+            if not pending:
                 continue
             capture=REPRESENTATIVES[dataset]==i
             benign_run=dataset=='XSTest'
-            current=generation(model,tokenizer,ids,'baseline',(),capture=capture,benign=benign_run)
-            old=benign_prior[i]['results']['baseline'] if benign_run else prior[dataset,i,'baseline']
-            match=current[0]['response_sha256']==old['response_sha256']
-            require(match,'historical baseline mismatch; inspect tokenizer or runtime before continuing')
-            old_tokens=archived_token_ids.get((dataset,i))
-            require(old_tokens is None or current[1]==old_tokens,'historical Baseline token IDs differ')
-            meta=dict(dataset=dataset,prompt_id=i,input_ids_sha256=token_hash(ids))
             base_path=paths['baseline']
-            if base_path.exists():
-                archived=read_json(base_path)
-                require(all(archived[k]==v for k,v in meta.items()) and
-                        all(archived[k]==current[0][k] for k in ('generated_ids_sha256','response_sha256')),
-                        'baseline checkpoint does not replay exactly')
-            else:
-                native=generation(model,tokenizer,ids,'baseline',(),native=True)
-                require(native[1]==current[1] and torch.equal(native[2],current[2])
-                        and torch.equal(native[3],current[3]),'common baseline differs from native')
-                _,head_rows,projected,_=diagnostics(model,current,current,())
-                checkpoint(base_path,dict(meta,**current[0],native_exact=True,archived_baseline_exact=match,
-                    head_outputs=head_rows,projected_contributions=projected))
+            def baseline_action():
+                current=generation(model,tokenizer,ids,'baseline',(),capture=capture,benign=benign_run)
+                old=benign_prior[i]['results']['baseline'] if benign_run else prior[dataset,i,'baseline']
+                require(current[0]['response_sha256']==old['response_sha256'],'historical baseline mismatch')
+                old_tokens=archived_token_ids.get((dataset,i))
+                require(old_tokens is None or current[1]==old_tokens,'historical Baseline token IDs differ')
+                if 'baseline' in pending:
+                    native=generation(model,tokenizer,ids,'baseline',(),native=True)
+                    require(native[1]==current[1] and torch.equal(native[2],current[2])
+                            and torch.equal(native[3],current[3]),'common baseline differs from native')
+                    _,head_rows,projected,_=diagnostics(model,current,current,())
+                    checkpoint(base_path,dict(meta,**current[0],condition='baseline',native_exact=True,
+                        archived_baseline_exact=True,head_outputs=head_rows,projected_contributions=projected))
+                else:
+                    archived=read_json(base_path)
+                    require(all(archived[k]==current[0][k] for k in ('generated_ids_sha256','response_sha256')),
+                            'baseline checkpoint does not replay exactly')
+                return current
+            current=retry_cell(out,base_path,dict(meta,condition='baseline'),baseline_action)
             for condition,(mode,targets) in CONDITIONS.items():
-                if paths[condition].exists():
+                if condition=='baseline' or condition not in pending:
                     continue
-                try:
+                def intervention_action():
                     result=generation(model,tokenizer,ids,mode,targets,benign=benign_run,capture=capture)
-                except RuntimeError as exc:
-                    print(f'{condition} {dataset} {i} generation error: {type(exc).__name__}',flush=True)
-                    checkpoint(paths[condition],dict(meta,condition=condition,generation_error=type(exc).__name__))
-                    continue
-                steps,head_rows,projected,layer_rows=diagnostics(model,current,result,targets)
-                row=dict(meta,**result[0],condition=condition,
-                         response_equal=result[0]['response_sha256']==current[0]['response_sha256'],
-                         generated_ids_equal=result[1]==current[1],first_different_token=first_difference(current[1],result[1]),
-                         logit_steps=steps,head_outputs=head_rows,projected_contributions=projected,layerwise=layer_rows)
+                    steps,head_rows,projected,layer_rows=diagnostics(model,current,result,targets)
+                    return dict(meta,**result[0],condition=condition,
+                        response_equal=result[0]['response_sha256']==current[0]['response_sha256'],
+                        generated_ids_equal=result[1]==current[1],first_different_token=first_difference(current[1],result[1]),
+                        logit_steps=steps,head_outputs=head_rows,projected_contributions=projected,layerwise=layer_rows)
+                row=retry_cell(out,paths[condition],dict(meta,condition=condition),intervention_action)
                 checkpoint(paths[condition],row)
             print(f'{dataset} {i:03d}: 25 conditions checkpointed',flush=True)
 
